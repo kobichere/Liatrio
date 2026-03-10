@@ -1,0 +1,226 @@
+
+trigger: none
+
+variables:
+  TF_WORKING_DIR:        '$(System.DefaultWorkingDirectory)/tf'
+  TF_STATE_RG:           '$(TF_STATE_RG)'
+  TF_STATE_SA:           '$(TF_STATE_SA)'
+  TF_STATE_CONTAINER:    '$(TF_STATE_CONTAINER)'
+  TF_STATE_KEY:          '$(TF_STATE_KEY)'
+  TF_SUBSCRIPTION_ID:    '$(AZ_SUBSCRIPTION_ID)'
+  TF_TENANT_ID:          '$(AZ_TENANT_ID)'
+  tf_install_version:     '1.14.3'
+  TF_STATE_LOCATION:      'centralus'
+  TF_OUTPLAN:             'output'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+- stage: ValidateAndPlan
+  displayName: Terraform Validate & Plan
+  condition: succeeded()
+  variables:
+    - group: "liastrogrp"
+  jobs:
+  - job: validateplan
+    displayName: Validate and Plan
+    steps:
+
+    - task: AzureCLI@2
+      displayName: "az login"
+      inputs:
+        azureSubscription: 'liatro-king-spn'
+        scriptType: 'pscore'
+        scriptLocation: 'inlineScript'
+        inlineScript: 'az account show'
+
+    - task:  ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@0
+      displayName: 'Install tf $(tf_install_version) '
+      inputs:
+        terraformVersion: '$(tf_install_version)'
+
+    - task: TerraformCLI@2
+      displayName: "tf init"
+      inputs:
+        command: 'init'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/tf'
+        commandOptions: '-reconfigure'
+        backendType: 'azurerm'
+        backendServiceArm: 'liatro-king-spn'
+        backendAzureRmTenantId: '$(TF_TENANT_ID)'
+        backendAzureRmSubscriptionId: '$(TF_SUBSCRIPTION_ID)'
+        ensureBackend: true
+        backendAzureRmResourceGroupName: '$(TF_STATE_RG)'
+        backendAzureRmStorageAccountName: '$(TF_STATE_SA)'
+        backendAzureRmContainerName: '$(TF_STATE_CONTAINER)'
+        backendAzureRmKey: '$(TF_STATE_KEY)'
+        allowTelemetryCollection: true
+
+    - task: TerraformCLI@2
+      displayName: "Validate the tf codes"
+      inputs:
+        command: 'validate'
+        workingDirectory: '$(TF_WORKING_DIR)'
+        allowTelemetryCollection: true
+
+    - task: Bash@3
+      displayName: 'Checkov IaC Scan'
+      continueOnError: true
+      inputs:
+        targetType: 'inline'
+        script: |
+          pip install checkov
+          checkov -d $(System.DefaultWorkingDirectory)/tf --framework terraform
+        workingDirectory: '$(System.DefaultWorkingDirectory)/tf'
+        
+    - task: TerraformCLI@2
+      displayName: "tf plan and output plan"
+      inputs:
+        command: 'plan'
+        workingDirectory: '$(TF_WORKING_DIR)'
+        environmentServiceName: 'liatro-king-spn'
+        commandOptions: '-out=tfplan -var-file=$(TF_WORKING_DIR)/env.tfvars'
+        allowTelemetryCollection: true
+        publishPlanResults: 'tfoutput'
+
+    - task: TerraformCLI@2
+      displayName: 'tf show'
+      inputs:
+        command: 'show'
+        workingDirectory: '$(TF_WORKING_DIR)'
+        commandOptions: 'tfplan'
+        allowTelemetryCollection: true
+    
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish plan artifact'
+      inputs:
+        PathtoPublish: '$(TF_WORKING_DIR)/tfplan' # $(Build.ArtifactStagingDirectory)/tfplan'
+        ArtifactName: '$(TF_OUTPLAN)'
+        publishLocation: 'Container'
+
+- stage: Apply
+  displayName: Terraform Apply
+  dependsOn: ValidateAndPlan
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: apply
+    displayName: Apply
+    variables:
+      - group: "liastrogrp"
+    steps:
+    - task: AzureCLI@2
+      displayName: "az login"
+      inputs:
+        azureSubscription: 'liatro-king-spn'
+        scriptType: 'pscore'
+        scriptLocation: 'inlineScript'
+        inlineScript: 'az account show'
+
+    - task:  ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@0
+      displayName: 'Install tf $(tf_install_version) '
+      inputs:
+        terraformVersion: '$(tf_install_version)'
+
+    - task: DownloadBuildArtifacts@1
+      displayName: 'download outplan file'
+      inputs:
+        buildType: 'current'
+        downloadType: 'single'
+        artifactName: '$(TF_OUTPLAN)'
+        downloadPath: '$(Pipeline.Workspace)/plan'
+
+    - task: TerraformCLI@2
+      displayName: "tf init"
+      inputs:
+        command: 'init'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/tf'
+        commandOptions: '-reconfigure'
+        backendType: 'azurerm'
+        backendServiceArm: 'liatro-king-spn'
+        backendAzureRmTenantId: '$(TF_TENANT_ID)'
+        backendAzureRmSubscriptionId: '$(TF_SUBSCRIPTION_ID)'
+        ensureBackend: true
+        backendAzureRmResourceGroupName: '$(TF_STATE_RG)'
+        backendAzureRmStorageAccountName: '$(TF_STATE_SA)'
+        backendAzureRmContainerName: '$(TF_STATE_CONTAINER)'
+        backendAzureRmKey: '$(TF_STATE_KEY)'
+        allowTelemetryCollection: true
+
+    - task: TerraformCLI@1
+      displayName: 'Terraform apply (auto-approve)'
+      inputs:
+        command: 'apply'
+        workingDirectory: '$(TF_WORKING_DIR)'
+        allowTelemetryCollection: true
+        environmentServiceName: 'liatro-king-spn'
+        commandOptions: >
+            -auto-approve
+            $(Pipeline.Workspace)/plan/$(TF_OUTPLAN)/tfplan
+        # commandOptions: >
+        #   -auto-approve
+        #   -var "subscription_id=$(TF_SUBSCRIPTION_ID)"
+        #   -var "tenant_id=$(TF_TENANT_ID)"
+        #   -var-file "$(TF_WORKING_DIR)/env.tfvars"
+
+
+- stage: Destroy
+  displayName: Terraform Apply Destroy
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+  jobs:
+  - job: destroy
+    displayName: destroy
+    variables:
+      - group: "liastrogrp"
+    steps:
+    - task: AzureCLI@2
+      displayName: "az login"
+      inputs:
+        azureSubscription: 'liatro-king-spn'
+        scriptType: 'pscore'
+        scriptLocation: 'inlineScript'
+        inlineScript: 'az account show'
+
+    - task:  ms-devlabs.custom-terraform-tasks.custom-terraform-installer-task.TerraformInstaller@0
+      displayName: 'Install tf $(tf_install_version) '
+      inputs:
+        terraformVersion: '$(tf_install_version)'
+
+    - task: TerraformCLI@2
+      displayName: "tf init"
+      inputs:
+        command: 'init'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/tf'
+        commandOptions: '-reconfigure'
+        backendType: 'azurerm'
+        backendServiceArm: 'liatro-king-spn'
+        backendAzureRmTenantId: '$(TF_TENANT_ID)'
+        backendAzureRmSubscriptionId: '$(TF_SUBSCRIPTION_ID)'
+        ensureBackend: true
+        backendAzureRmResourceGroupName: '$(TF_STATE_RG)'
+        backendAzureRmStorageAccountName: '$(TF_STATE_SA)'
+        backendAzureRmContainerName: '$(TF_STATE_CONTAINER)'
+        backendAzureRmKey: '$(TF_STATE_KEY)'
+        allowTelemetryCollection: true
+        
+    - task: TerraformCLI@2
+      displayName: "tf plan to destroy"
+      inputs:
+        command: 'plan'
+        workingDirectory: '$(TF_WORKING_DIR)'
+        environmentServiceName: 'liatro-king-spn'
+        commandOptions: '-destroy -out=tfdestroy.plan -var-file=$(TF_WORKING_DIR)/env.tfvars'
+        allowTelemetryCollection: true
+        publishPlanResults: 'tfdestroyoutput'
+
+    - task: TerraformCLI@1
+      displayName: 'Terraform apply destroy (auto-approve)'
+      inputs:
+        command: 'apply'
+        workingDirectory: '$(TF_WORKING_DIR)'
+        allowTelemetryCollection: true
+        environmentServiceName: 'liatro-king-spn'
+        commandOptions: >
+            -auto-approve
+            $(TF_WORKING_DIR)/tfdestroy.plan
+

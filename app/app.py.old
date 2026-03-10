@@ -1,0 +1,18 @@
+
+from flask import Flask, jsonify
+import time
+
+app = Flask(__name__)
+
+# Required payload (timestamp is fixed per spec)
+@app.route("/api/message", methods=["GET"])
+def message():
+    return jsonify({"message": "Automate all the things!", "timestamp": 1529729125})
+
+# Basic health endpoint for probes/tests
+@app.route("/healthz", methods=["GET"])
+def healthz():
+    return jsonify({"status": "ok", "now": int(time.time())})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080)

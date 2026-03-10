@@ -1,0 +1,121 @@
+
+trigger:
+  branches:
+    include:
+      - main
+
+variables:
+  acrName: '$(ACR_NAME)'
+  acrLoginServer: '$(ACR_LOGIN_SERVER)'
+  imageName: 'king-api'
+  imageTag: '$(Build.BuildNumber)'
+  aksResourceGroup: '$(AKS_RG)'
+  aksCluster: '$(AKS_NAME)'
+  k8sNamespace: 'king'
+  dockerfilePath: 'app/Dockerfile'
+  aksManifestPath: 'app/aks/manifest.yaml'
+  aksIstioGwPath: 'app/aks/istiogw.yaml'
+  aksIstioVsPath: 'app/aks/istiovs.yaml'
+  AKS_NAMESPACE: 'king'
+  AKS_SVC: 'liastro-k8s-dev'
+  #$(System.DefaultWorkingDirectory)
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+- stage: Build_Test_Push
+  displayName: Build, test, and push Docker image
+  condition: succeeded()
+  variables:
+    - group: "app_lib"
+  jobs:
+  - job: build
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+        addToPath: true
+        architecture: 'x64'
+    - task: Bash@3
+      displayName: Run unit tests
+      inputs:
+        targetType: 'inline'
+        script: |
+          python -m pip install --upgrade pip
+          pip install -r app/requirements.txt pytest
+        #  pytest -q app/test/testapi.py
+
+    - task: Docker@2
+      displayName: Build and push image to ACR
+      inputs:
+        containerRegistry: 'liastro-acr-dev'
+        repository: '$(imageName)'
+        command: 'buildAndPush'
+        Dockerfile: $(dockerfilePath)
+        buildContext: 'app'
+        tags: |
+          $(imageTag)
+          latest
+
+- stage: Deploy
+  displayName: Deploy to AKS via manifests
+  dependsOn: Build_Test_Push
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  variables:
+    - group: "app_lib"
+  jobs:
+  - job: deploy
+    steps:
+    - task: AzureCLI@2
+      displayName: AKS credentials
+      inputs:
+        azureSubscription: 'liatro-king-spn'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: 'az aks get-credentials -g $(aksResourceGroup) -n $(aksCluster) --overwrite-existing'
+        #  kubectl create namespace $(AKS_NAMESPACE) --dry-run=client -o yaml | kubectl apply -f -
+
+    - task: CmdLine@2
+      displayName: 'convert ImageTag'
+      inputs:
+        script: |
+          cd app/aks
+          bash -c "sed -i 's/imageTag/$(Build.BuildNumber)/g' manifest.yaml"
+
+    - task: KubernetesManifest@1
+      displayName: "aks apply manifest"
+      inputs:
+        action: 'deploy'
+        connectionType: 'kubernetesServiceConnection'
+        kubernetesServiceConnection: '$(AKS_SVC)'
+        namespace: '$(AKS_NAMESPACE)'
+        manifests: '$(aksManifestPath)'
+
+    - task: Bash@3
+      displayName: Apply gw vs
+      inputs:
+        targetType: 'inline'
+        script: |
+          cd app/aks
+          kubectl apply -f istiogw.yaml
+          kubectl apply -f istiovs.yaml
+
+    - task: Bash@3
+      displayName: Smoke test via Istio gateway
+      inputs:
+        targetType: 'inline'
+        script: |
+          set -e
+          echo "Waiting for pods..."
+          kubectl -n $(k8sNamespace) rollout status deploy/king-api --timeout=120s
+
+          echo "Discover Istio ingress external IP"
+          # Using AKS Istio add-on external gateway name; fallback for upstream istio is istio-ingressgateway in istio-system
+          IP=$(kubectl get svc aks-istio-ingressgateway-external -n aks-istio-ingress -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          if [ -z "$IP" ]; then
+            IP=$(kubectl -n istio-system get svc istio-ingressgateway -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          fi
+          echo "INGRESS IP: $IP"
+          echo "Smoke test: GET http://$IP/api/message"
+

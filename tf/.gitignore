@@ -1,0 +1,7 @@
+
+!*.tf
+!*.tfvars
+!.terraformignore
+!backend.conf
+.terraform
+README.md

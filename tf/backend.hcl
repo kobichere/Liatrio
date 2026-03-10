@@ -1,0 +1,7 @@
+resource_group_name = "rg-tf-state"
+storage_account_name = "tfstatekings"
+container_name = "devstatefile"
+subscription_id = "691e523c-4130-4b14-8ee1-734a869c57bc"
+tenant_id = "91d44e6b-9235-40e8-bc2b-3480b63d9a85"
+# location = "centralus"
+key = "king.cli.liastro.terraform.tfstate"
